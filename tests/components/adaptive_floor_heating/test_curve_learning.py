@@ -5,6 +5,31 @@ import unittest
 from custom_components.adaptive_floor_heating.curve_learning import (
     CurveResult, CurveStandards, CurveTracker,
 )
+from custom_components.adaptive_floor_heating.off_response import valid_profile
+
+# Recorded 2026-12-02 22:48 KST, one slow bedroom sensor, as (seconds after OFF, temperature):
+# maximum 24.07 at 126 min, then 0.1-0.2 C below it until the six-hour limit. OFF at 23.33.
+# The same series is used in test_history.py.
+RECORDED_PLATEAU_OFF = 23.33
+RECORDED_PLATEAU = (
+    (352.3, 23.46), (1496.5, 23.78), (2048.7, 23.76), (3514.5, 23.99), (5070.2, 24), (5201.4, 23.96), (6104.8, 24.03), (7540.2, 24.07),
+    (8273, 24.02), (8685.2, 23.98), (9528.4, 24), (10371.6, 23.99), (11686.5, 23.98), (13052.3, 23.96), (13845.4, 23.93), (15170.5, 23.92),
+    (17560.1, 23.9), (18373.2, 23.93), (18464.3, 23.96), (18544.8, 23.88), (18765.8, 23.92), (19047, 23.95), (20191.8, 23.92), (20794.2, 23.9),
+)
+SIX_HOURS = 6 * 3600
+OFF_AT = 1800
+
+
+def heated_tracker(off_value):
+    """Thirty minutes of heating that ends at ``off_value`` with a measured response."""
+    tracker = CurveTracker()
+    tracker.seed(False, off_value - 0.3, 0)
+    tracker.switch(True, 0, start_reason="THRESHOLD_START")
+    for minute in (10, 20, 30):
+        tracker.report_temperature(round(off_value - 0.3 + minute * 0.01, 3), minute * 60)
+    tracker.switch(False, OFF_AT, off_reason="TARGET_REACHED", response_observed=True,
+                   target_peak_temperature=off_value)
+    return tracker
 
 
 class CurveLearningTests(unittest.TestCase):
@@ -83,21 +108,25 @@ class CurveLearningTests(unittest.TestCase):
         anchors = [(0,26.1),(10,26.3),(25,26.4),(50,26.5),(91,26.6),
                    (159,26.5),(161,26.6),(165,26.5),(168,26.6),(172,26.5),
                    (175,26.6),(178,26.5),(191,26.4),(201,26.3),(211,26.2)]
-        for elapsed in range(1, 202):
+        # The first 0.2 C fall is at +191 min and the extra 0.1 C at +201 min; the decline has
+        # been held for the required 15 minutes at +206 min.
+        for elapsed in range(1, 207):
             temperature = next(value for minute,value in reversed(anchors) if minute <= elapsed)
             at = (140+elapsed)*60
             curve.report_temperature(temperature, at)
             basic.report_temperature(temperature, at)
-            if elapsed < 201:
+            if elapsed < 206:
                 self.assertEqual(curve.take_results(), [])
                 self.assertEqual(basic.completed_cycles, 0)
         result = curve.take_results()[0]
         self.assertEqual(result.end_reason, "PEAK_CONFIRMED")
-        self.assertEqual(result.ended_at, (140+201)*60)
+        self.assertEqual(result.peak_method, "fall")
+        self.assertEqual(result.ended_at, (140+206)*60)
         self.assertEqual(result.peak_at, (140+177)*60)
         self.assertAlmostEqual(result.peak_confirmation_drop, .3)
         self.assertAlmostEqual(result.peak_confirmation_extra_drop, .1)
         self.assertEqual(result.peak_confirmation_reports, 2)
+        self.assertEqual(result.peak_confirmation_persist_minutes, 15)
         self.assertEqual(basic.completed_cycles, 1)
         self.assertEqual(basic.last_cycle.peak_delay_minutes, 177)
         self.assertEqual(CurveStandards().assess(result), (True, "ACCEPTED"))
@@ -110,7 +139,7 @@ class CurveLearningTests(unittest.TestCase):
         tracker.switch(False, 4*3600, response_observed=True)
         tracker.report_temperature(21.5, 7*3600)
         tracker.report_temperature(21.2, 7*3600+300)
-        tracker.report_temperature(21.1, 7*3600+600)
+        tracker.report_temperature(21.1, 7*3600+1200)
         result = tracker.take_results()[0]
         self.assertEqual(len(result.buckets), 84)
         self.assertTrue(CurveStandards().assess(result)[0])
@@ -133,7 +162,7 @@ class CurveLearningTests(unittest.TestCase):
             self.assertEqual(tracker.take_results(), [])
         tracker.report_temperature(24.4, 160 * 60)
         self.assertEqual(tracker.take_results(), [])
-        tracker.report_temperature(24.3, 170 * 60)
+        tracker.report_temperature(24.3, 175 * 60)
         result = tracker.take_results()[0]
         self.assertEqual(result.peak_at, 140 * 60)
         self.assertAlmostEqual(result.residual_rise, 0.7)
@@ -187,15 +216,15 @@ class CurveLearningTests(unittest.TestCase):
         tracker.advance(1560)
         self.assertEqual(tracker.take_results(), [])
         tracker.report_temperature(20.3, 1860)
-        tracker.report_temperature(20.2, 2460)
+        tracker.report_temperature(20.2, 2760)
         heating = tracker.take_results()
         self.assertEqual(len(heating), 1)
         self.assertEqual(heating[0].curve_type, "PREDICTIVE_WARM_HEATING")
         self.assertAlmostEqual(heating[0].residual_rise, 0.2)
-        tracker.report_temperature(20.0, 2760)
-        tracker.set_preset("away", 2800)
+        tracker.report_temperature(20.0, 3060)
+        tracker.set_preset("away", 3100)
         self.assertEqual(tracker.take_results(), [])
-        tracker.switch(True, 3060)
+        tracker.switch(True, 3360)
         cooling = tracker.take_results()
         self.assertEqual(len(cooling), 1)
         self.assertEqual(cooling[0].curve_type, "COOLING")
@@ -215,14 +244,14 @@ class CurveLearningTests(unittest.TestCase):
                                target_peak_temperature=20.0, sunrise_saving=True)
                 tracker.report_temperature(20.6, 960)
                 tracker.report_temperature(20.3, 1860)
-                tracker.report_temperature(confirming_temperature, 2460)
+                tracker.report_temperature(confirming_temperature, 2760)
                 if confirming_temperature > 19.5:
                     heating, = tracker.take_results()
                     self.assertTrue(heating.sunrise_saving)
                     self.assertEqual(heating.target_peak_temperature, 20.0)
-                    tracker.report_temperature(19.6, 2700)
+                    tracker.report_temperature(19.6, 3000)
                     self.assertEqual(tracker.take_results(), [])
-                    tracker.report_temperature(19.5, 2760)
+                    tracker.report_temperature(19.5, 3060)
                     cooling, = tracker.take_results()
                 else:
                     heating, cooling = tracker.take_results()
@@ -282,7 +311,7 @@ class CurveLearningTests(unittest.TestCase):
         tracker.report_temperature(20.2, 1860)
         self.assertEqual(tracker.take_results(), [])
         tracker.report_temperature(19.9, 2160)
-        tracker.report_temperature(19.8, 2760)
+        tracker.report_temperature(19.8, 3060)
         result = tracker.take_results()[0]
         self.assertEqual(result.peak_at, 1860)
         self.assertTrue(all(60 + (index + 1) * 300 <= 1860 for index in result.buckets))
@@ -296,18 +325,18 @@ class CurveLearningTests(unittest.TestCase):
         tracker.report_temperature(20.6, 960)
         tracker.advance(1560)
         tracker.report_temperature(20.3, 1860)
-        tracker.report_temperature(20.2, 2460)
-        tracker.take_results()
-        tracker.report_temperature(20.3, 2760)
-        tracker.report_temperature(20.1, 3060)
-        tracker.report_temperature(20.25, 3360)
+        tracker.report_temperature(20.2, 2760)
+        self.assertEqual(tracker.take_results()[0].end_reason, "PEAK_CONFIRMED")
+        tracker.report_temperature(20.3, 3060)
+        tracker.report_temperature(20.1, 3360)
+        tracker.report_temperature(20.25, 3660)
         self.assertEqual(tracker.take_results(), [])
-        tracker.report_temperature(20.2, 3660)
+        tracker.report_temperature(20.2, 3960)
         self.assertEqual(tracker.take_results(), [])
-        tracker.report_temperature(20.31, 3960)
+        tracker.report_temperature(20.31, 4260)
         result = tracker.take_results()[0]
         self.assertEqual(result.end_reason, "REPEATED_RISE")
-        self.assertEqual(result.ended_at, 3960)
+        self.assertEqual(result.ended_at, 4260)
 
     def test_predictive_start_is_predictive_warm_after_any_away_duration(self):
         for away_duration in (10799, 10800, 14400):
@@ -401,11 +430,174 @@ class CurveLearningTests(unittest.TestCase):
         tracker.report_temperature(20.4, 960)
         tracker.report_temperature(20.1, 1561)
         tracker.report_temperature(20.0, 2161)
+        self.assertIsNone(tracker.cycle.peak_at)
+        tracker.report_temperature(20.0, 2461)
         self.assertEqual(tracker.cycle.peak_at, 960)
         self.assertEqual(tracker.cycle.cooling_buckets[0], 0)
         self.assertEqual(tracker.cycle.cooling_buckets[1], 0)
-        tracker.advance(2460)
         self.assertAlmostEqual(tracker.cycle.cooling_buckets[2], -0.3)
+        self.assertEqual(tracker.cycle.cooling_buckets[3], 0)
+        self.assertAlmostEqual(tracker.cycle.cooling_buckets[4], -0.1)
+        tracker.advance(2760)
+        self.assertEqual(tracker.cycle.cooling_buckets[5], 0)
+
+
+class PlateauPeakTests(unittest.TestCase):
+    """The observation limit: plateau accepted, everything else incomplete; related: history.py."""
+
+    def test_recorded_plateau_is_accepted_at_the_limit_and_marked(self):
+        tracker = heated_tracker(RECORDED_PLATEAU_OFF)
+        for at, value in RECORDED_PLATEAU:
+            tracker.report_temperature(value, OFF_AT + at)
+            self.assertEqual(tracker.take_results(), [])
+        tracker.advance(OFF_AT + SIX_HOURS - 1)
+        self.assertEqual(tracker.take_results(), [])
+        tracker.advance(OFF_AT + SIX_HOURS)
+        heating, cooling = tracker.take_results()
+        self.assertEqual(heating.end_reason, "PEAK_PLATEAU")
+        self.assertEqual(heating.peak_method, "plateau")
+        self.assertIsNone(heating.invalid_reason)
+        self.assertEqual(heating.peak_at, OFF_AT + 7540.2)
+        self.assertEqual(heating.peak_temperature, 24.07)
+        self.assertAlmostEqual(heating.residual_rise, 24.07 - RECORDED_PLATEAU_OFF)
+        self.assertEqual(heating.ended_at, OFF_AT + SIX_HOURS)
+        self.assertTrue(heating.plateau["accepted"])
+        self.assertAlmostEqual(heating.plateau["peak_age_minutes"], (SIX_HOURS - 7540.2) / 60)
+        self.assertIsNone(heating.peak_confirmation_persist_minutes)
+        self.assertIsNone(heating.peak_confirmation_extra_drop)
+        # Heating bins stop at the peak; the OFF trajectory ends exactly at the stored rise.
+        self.assertTrue(all((index + 1) * 300 <= heating.peak_at for index in heating.buckets))
+        self.assertTrue(valid_profile(heating.off_profile))
+        self.assertAlmostEqual(heating.off_profile["points"][-1][0], 7540.2 / 60)
+        self.assertAlmostEqual(heating.off_profile["points"][-1][1], heating.residual_rise)
+        self.assertEqual(CurveStandards().assess(heating), (True, "ACCEPTED"))
+        # The maximum is older than the three-hour cooling window, so cooling closes at once.
+        self.assertEqual((cooling.curve_type, cooling.end_reason), ("COOLING", "THREE_HOUR_TIMEOUT"))
+        self.assertEqual(cooling.peak_method, "plateau")
+        self.assertEqual(len(cooling.buckets), 36)
+        # Three hours after the maximum (18340.2 s after OFF) the held value is 23.9.
+        self.assertAlmostEqual(sum(cooling.buckets.values()), 23.9 - 24.07)
+        self.assertEqual(cooling.ended_at, heating.peak_at + 3 * 3600)
+        self.assertIsNone(tracker.cycle)
+
+    def test_late_report_after_the_limit_is_not_plateau_evidence(self):
+        tracker = heated_tracker(RECORDED_PLATEAU_OFF)
+        for at, value in RECORDED_PLATEAU:
+            tracker.report_temperature(value, OFF_AT + at)
+        # No timer ran; a much higher value arrives two minutes after the limit.
+        tracker.report_temperature(25.5, OFF_AT + SIX_HOURS + 120)
+        heating, cooling = tracker.take_results()
+        self.assertEqual(heating.end_reason, "PEAK_PLATEAU")
+        self.assertEqual(heating.peak_temperature, 24.07)
+        self.assertEqual(heating.ended_at, OFF_AT + SIX_HOURS + 120)
+        # Held values inside the final hour (18000-21600 s after OFF), weighted by their duration.
+        final_hour = ((373.2, 23.9), (91.1, 23.93), (80.5, 23.96), (221.0, 23.88), (281.2, 23.92),
+                      (1144.8, 23.95), (602.4, 23.92), (805.8, 23.9))
+        self.assertAlmostEqual(sum(seconds for seconds, _ in final_hour), 3600)
+        self.assertAlmostEqual(heating.plateau["final_mean"],
+                               sum(seconds * value for seconds, value in final_hour) / 3600)
+        self.assertEqual(cooling.end_reason, "THREE_HOUR_TIMEOUT")
+
+    def test_recent_plateau_keeps_the_cooling_segment_open(self):
+        tracker = heated_tracker(24.0)
+        peak_at = OFF_AT + 4.5 * 3600
+        for at, value in ((3600, 24.3), (7200, 24.5), (peak_at - OFF_AT, 24.6), (17100, 24.5), (18000, 24.45)):
+            tracker.report_temperature(value, OFF_AT + at)
+        tracker.advance(OFF_AT + SIX_HOURS)
+        heating, = tracker.take_results()
+        self.assertEqual((heating.end_reason, heating.peak_at, heating.peak_temperature), ("PEAK_PLATEAU", peak_at, 24.6))
+        self.assertAlmostEqual(heating.plateau["peak_age_minutes"], 90)
+        cycle = tracker.cycle
+        self.assertIsNotNone(cycle)
+        self.assertEqual(len(cycle.cooling_buckets), 18)
+        self.assertAlmostEqual(sum(cycle.cooling_buckets.values()), -0.15)
+        # A real report continues the cooling record; the three-hour window ends it.
+        tracker.report_temperature(24.4, OFF_AT + SIX_HOURS + 600)
+        tracker.advance(peak_at + 3 * 3600)
+        cooling, = tracker.take_results()
+        self.assertEqual((cooling.end_reason, cooling.peak_method), ("THREE_HOUR_TIMEOUT", "plateau"))
+        self.assertAlmostEqual(sum(cooling.buckets.values()), -0.2)
+
+    def test_reference_still_rising_at_the_limit_stays_incomplete(self):
+        tracker = heated_tracker(24.0)
+        for minute in range(10, 360, 10):
+            tracker.report_temperature(round(24.0 + minute * 0.003, 3), OFF_AT + minute * 60)
+        tracker.advance(OFF_AT + SIX_HOURS)
+        result, = tracker.take_results()
+        self.assertEqual((result.end_reason, result.invalid_reason), ("PEAK_TIMEOUT", "INCOMPLETE_PEAK"))
+        self.assertIsNone(result.peak_at)
+        self.assertIsNone(result.peak_temperature)
+        self.assertIsNone(result.peak_method)
+        self.assertEqual(result.plateau["reason"], "PEAK_TOO_RECENT")
+        self.assertFalse(result.plateau["accepted"])
+        self.assertAlmostEqual(result.plateau["peak_age_minutes"], 10)
+        self.assertAlmostEqual(result.observed_peak_temperature, 25.05)
+        self.assertEqual(CurveStandards().assess(result), (False, "INCOMPLETE_PEAK"))
+        self.assertIsNone(tracker.cycle)
+
+    def test_second_climb_at_the_limit_stays_incomplete(self):
+        tracker = heated_tracker(24.0)
+        for at, value in ((3600, 24.6), (7200, 24.35), (14400, 24.35), (18000, 24.5)):
+            tracker.report_temperature(value, OFF_AT + at)
+        tracker.advance(OFF_AT + SIX_HOURS)
+        result, = tracker.take_results()
+        self.assertEqual((result.end_reason, result.invalid_reason), ("PEAK_TIMEOUT", "INCOMPLETE_PEAK"))
+        self.assertEqual(result.plateau["reason"], "STILL_RISING")
+        self.assertAlmostEqual(result.plateau["rise_c"], 0.15)
+
+    def test_next_heating_before_the_limit_stays_incomplete(self):
+        tracker = heated_tracker(RECORDED_PLATEAU_OFF)
+        for at, value in RECORDED_PLATEAU[:16]:
+            tracker.report_temperature(value, OFF_AT + at)
+        tracker.switch(True, OFF_AT + 15300, start_reason="THRESHOLD_START")
+        result, = tracker.take_results()
+        self.assertEqual((result.end_reason, result.invalid_reason), ("NEXT_ON_BEFORE_PEAK", "INCOMPLETE_PEAK"))
+        self.assertIsNone(result.peak_at)
+        self.assertIsNone(result.peak_method)
+        self.assertIsNone(result.plateau)
+
+    def test_invalidated_or_unresponsive_cycle_is_never_a_plateau(self):
+        tracker = heated_tracker(RECORDED_PLATEAU_OFF)
+        for at, value in RECORDED_PLATEAU:
+            tracker.report_temperature(value, OFF_AT + at)
+        tracker.invalidate("MANUAL_TARGET_CHANGE")
+        tracker.advance(OFF_AT + SIX_HOURS)
+        result, = tracker.take_results()
+        self.assertEqual((result.end_reason, result.invalid_reason), ("PEAK_TIMEOUT", "MANUAL_TARGET_CHANGE"))
+        self.assertIsNone(result.peak_at)
+        self.assertIsNone(result.plateau)
+        # No measurable response to the heating: slow cooling from OFF is not a peak at OFF.
+        idle = CurveTracker()
+        idle.seed(False, 24, 0)
+        idle.switch(True, 0)
+        idle.switch(False, OFF_AT)
+        for minute in range(40, 400, 10):
+            idle.report_temperature(round(24 - minute * 0.0005, 4), minute * 60)
+        idle.advance(OFF_AT + SIX_HOURS)
+        result, = idle.take_results()
+        self.assertEqual((result.end_reason, result.invalid_reason), ("PEAK_TIMEOUT", "INCOMPLETE_PEAK"))
+        self.assertEqual(result.plateau["reason"], "NO_HEATING_RESPONSE")
+
+    def test_shorter_observation_limit_needs_two_hours_for_a_plateau(self):
+        tracker = CurveTracker(max_peak_wait_seconds=3600)
+        tracker.seed(False, 23.7, 0)
+        tracker.switch(True, 0)
+        tracker.report_temperature(24.0, 1200)
+        tracker.switch(False, OFF_AT, response_observed=True)
+        tracker.report_temperature(23.9, OFF_AT + 600)
+        tracker.advance(OFF_AT + 3600)
+        result, = tracker.take_results()
+        self.assertEqual((result.end_reason, result.invalid_reason), ("PEAK_TIMEOUT", "INCOMPLETE_PEAK"))
+        self.assertEqual(result.plateau["reason"], "OBSERVATION_TOO_SHORT")
+
+    def test_confirmed_fall_is_marked_as_fall(self):
+        tracker = heated_tracker(24.0)
+        for at, value in ((1800, 24.5), (3600, 24.3), (4500, 24.2)):
+            tracker.report_temperature(value, OFF_AT + at)
+        result, = tracker.take_results()
+        self.assertEqual((result.end_reason, result.peak_method), ("PEAK_CONFIRMED", "fall"))
+        self.assertEqual(result.peak_confirmation_persist_minutes, 15)
+        self.assertIsNone(result.plateau)
 
 
 if __name__ == "__main__":

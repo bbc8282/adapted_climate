@@ -23,6 +23,79 @@ MAX_PEAK_WAIT_SECONDS = MAX_OFF_PEAK_MINUTES * 60
 PEAK_CONFIRM_DROP = 0.2
 PEAK_CONFIRM_REPORTS = 2
 PEAK_CONFIRM_EXTRA_DROP = 0.1
+# The decline must be held this long: a sensor that swings 0.3 C within minutes otherwise
+# confirms a "peak" minutes after OFF. Related: curve_learning.py, curve_storage.py.
+PEAK_CONFIRM_PERSIST_SECONDS = 15 * 60
+# Plateau at the observation limit: the maximum must be this old and the last interval
+# must not lie higher than the one before it. Related: curve_learning.py CurveTracker.advance.
+PLATEAU_MIN_AGE_SECONDS = 60 * 60
+PLATEAU_MAX_RISE = 0.05
+PEAK_METHOD_FALL = "fall"
+PEAK_METHOD_PLATEAU = "plateau"
+
+
+def held_mean(reports, start: float, end: float) -> float | None:
+    """Time-weighted mean of held (timestamp, temperature) reports over [start, end].
+
+    Reports are a step function: each value holds until the next report. Returns None
+    when the interval is empty or starts before the first report.
+    """
+    if not reports or end <= start or reports[0][0] > start:
+        return None
+    total = 0.0
+    for index, (at, value) in enumerate(reports):
+        until = reports[index + 1][0] if index + 1 < len(reports) else end
+        low, high = max(at, start), min(until, end)
+        if high > low:
+            total += value * (high - low)
+        if until >= end:
+            break
+    return total / (end - start)
+
+
+def plateau_evidence(reports, off_at: float, end: float, peak_at: float | None,
+                     peak_temperature: float | None, responded: bool) -> dict:
+    """Decide at the observation limit whether the observed maximum can stand as the peak.
+
+    No fall was confirmed, so the rise must be shown to be over another way: the heating
+    produced a measurable response, no report reached the maximum again during the final
+    PLATEAU_MIN_AGE_SECONDS, and the held mean of that final interval is not more than
+    PLATEAU_MAX_RISE above the mean of the equally long interval before it. A reference
+    that is still climbing fails the age test (its maximum is recent) or the rise test.
+    ``reports`` are held (timestamp, temperature) pairs from OFF onward.
+    Related: curve_learning.py, curve_storage.py peak_confirmation evidence.
+    """
+    evidence = {
+        "accepted": False, "reason": None,
+        "minimum_peak_age_minutes": PLATEAU_MIN_AGE_SECONDS / 60,
+        "maximum_rise_c": PLATEAU_MAX_RISE,
+        "peak_age_minutes": None, "final_mean": None, "previous_mean": None, "rise_c": None,
+    }
+    if peak_at is None or peak_temperature is None or not isfinite(end) or peak_at < off_at:
+        evidence["reason"] = "NO_PEAK_CANDIDATE"
+        return evidence
+    evidence["peak_age_minutes"] = (end - peak_at) / 60
+    if not responded:
+        evidence["reason"] = "NO_HEATING_RESPONSE"
+        return evidence
+    if end - off_at < 2 * PLATEAU_MIN_AGE_SECONDS:
+        evidence["reason"] = "OBSERVATION_TOO_SHORT"
+        return evidence
+    if end - peak_at < PLATEAU_MIN_AGE_SECONDS:
+        evidence["reason"] = "PEAK_TOO_RECENT"
+        return evidence
+    held = [(at, value) for at, value in reports if at <= end]
+    final = held_mean(held, end - PLATEAU_MIN_AGE_SECONDS, end)
+    previous = held_mean(held, end - 2 * PLATEAU_MIN_AGE_SECONDS, end - PLATEAU_MIN_AGE_SECONDS)
+    if final is None or previous is None or not isfinite(final) or not isfinite(previous):
+        evidence["reason"] = "INSUFFICIENT_REPORTS"
+        return evidence
+    evidence.update(final_mean=final, previous_mean=previous, rise_c=final - previous)
+    if final - previous > PLATEAU_MAX_RISE + 1e-9:
+        evidence["reason"] = "STILL_RISING"
+        return evidence
+    evidence["accepted"] = True
+    return evidence
 
 
 @dataclass
@@ -32,6 +105,9 @@ class PeakTracker:
     The extra fall is measured from the first qualifying report, not between adjacent
     reports: averaged multi-sensor rooms move in 0.01-0.05 C steps, so a 0.1 C fall
     between two consecutive reports almost never happens on a slow floor coast.
+    The decline must also have been held for PEAK_CONFIRM_PERSIST_SECONDS: every report
+    since the first qualifying one stayed 0.2 C below the maximum. One report back inside
+    that band restarts the decline, so swings of a few minutes cannot confirm.
     Related: curve_learning.py.
     """
 
@@ -46,6 +122,7 @@ class PeakTracker:
     decline_reports: int = 0
     confirmation_extra_drop: float | None = None
     decline_temperature: float | None = None
+    confirmation_persist_seconds: float | None = None
 
     def report(self, temperature: float, now: float) -> bool:
         """Ignore small dips and duplicate reports; retain the last actual maximum timestamp."""
@@ -54,6 +131,7 @@ class PeakTracker:
         if not isfinite(temperature) or not isfinite(now):
             self.decline_at, self.decline_reports = None, 0
             self.confirmation_extra_drop = None
+            self.confirmation_persist_seconds = None
             return False
         self.trough_temperature = min(self.trough_temperature, temperature)
         if (temperature - self.trough_temperature >= 0.1 - 1e-9
@@ -64,24 +142,33 @@ class PeakTracker:
             self.decline_at = None
             self.decline_reports = 0
             self.confirmation_extra_drop = None
+            self.confirmation_persist_seconds = None
         elif self.responded and self.peak_temperature - temperature >= PEAK_CONFIRM_DROP - 1e-9:
             # A later distinct real report must sit a further 0.1 C below the first qualifying
             # fall; repeating the same low value never confirms. The anchor stays put while the
             # temperature remains in the decline zone, so slow averaged declines accumulate.
+            # The zone must also have been held for the persistence time, measured from the
+            # first qualifying report; a report that arrives earlier waits for a later one.
             # Related: curve_storage.py retained confirmation evidence and diagnostic_snapshot phase.
-            if self.decline_reports >= 1 and self.decline_temperature is not None:
+            if (self.decline_reports >= 1 and self.decline_temperature is not None
+                    and self.decline_at is not None):
                 extra_drop = self.decline_temperature - temperature
-                if extra_drop >= PEAK_CONFIRM_EXTRA_DROP - 1e-9:
+                held = now - self.decline_at
+                if (extra_drop >= PEAK_CONFIRM_EXTRA_DROP - 1e-9
+                        and held >= PEAK_CONFIRM_PERSIST_SECONDS - 1e-6):
                     self.decline_reports = PEAK_CONFIRM_REPORTS
                     self.confirmation_extra_drop = extra_drop
+                    self.confirmation_persist_seconds = held
             else:
                 self.decline_at, self.decline_reports = now, 1
                 self.decline_temperature = temperature
                 self.confirmation_extra_drop = None
+                self.confirmation_persist_seconds = None
         else:
             self.decline_at = None
             self.decline_reports = 0
             self.confirmation_extra_drop = None
+            self.confirmation_persist_seconds = None
         self.previous_at, self.previous_temperature = now, temperature
         return self.decline_reports >= PEAK_CONFIRM_REPORTS
 
@@ -110,6 +197,8 @@ class CompletedCycle:
     curvature_at_off: float | None = None
     peak_temperature: float | None = None
     off_context: dict | None = None
+    # "fall" (confirmed decline) or "plateau" (accepted at the observation limit).
+    peak_method: str = PEAK_METHOD_FALL
 
 
 class TemperatureHistory:
@@ -363,6 +452,16 @@ class ThermalObservation:
                     self._response_delay_minutes = (now - self.heating_started) / 60
         elif self.heater_state is False and self.off_at is not None:
             if now - self.off_at >= self.max_peak_wait_seconds:
+                # No fall was confirmed in time. Keep the maximum only when the reports up to
+                # the limit show that the rise is over; related: plateau_evidence, curve_learning.py.
+                tracker = self._peak_tracker
+                if (tracker is not None and not self._coast_overflow
+                        and self._peak_at is not None and self._peak_at >= self.off_at
+                        and plateau_evidence(
+                            [(sample.timestamp, sample.temperature) for sample in self._coast_samples],
+                            self.off_at, self.off_at + self.max_peak_wait_seconds,
+                            self._peak_at, self._peak_temperature, tracker.responded)["accepted"]):
+                    self._complete_cycle(PEAK_METHOD_PLATEAU)
                 self._clear_coast()
                 return
             # Confirm the observed peak only after sustained cooling; related: curve_learning.py.
@@ -378,21 +477,26 @@ class ThermalObservation:
                 if self._response_delay_minutes is None and tracker.responded:
                     self._response_delay_minutes = self._off_duration_minutes + (now - self.off_at) / 60
             if confirmed and self._peak_at >= self.off_at and not self._coast_overflow:
-                self.last_cycle = CompletedCycle(
-                    response_delay_minutes=self._response_delay_minutes,
-                    residual_rise=max(0.0, self._peak_temperature - self._off_temperature),
-                    peak_delay_minutes=(self._peak_at - self.off_at) / 60,
-                    heating_rate_c_per_hour=self._heating_rate_c_per_hour,
-                    response_curve=self._off_curve,
-                    coast_curve=self._build_coast_curve(),
-                    heating_duration_minutes=self._off_duration_minutes,
-                    slope_at_off=self._slope_at_off,
-                    curvature_at_off=self._curvature_at_off,
-                    peak_temperature=self._peak_temperature,
-                    off_context=self._off_context,
-                )
-                self.completed_cycles += 1
+                self._complete_cycle(PEAK_METHOD_FALL)
                 self._clear_coast()
+
+    def _complete_cycle(self, method: str) -> None:
+        """Publish the coast as one completed cycle; the caller clears the coast state."""
+        self.last_cycle = CompletedCycle(
+            response_delay_minutes=self._response_delay_minutes,
+            residual_rise=max(0.0, self._peak_temperature - self._off_temperature),
+            peak_delay_minutes=(self._peak_at - self.off_at) / 60,
+            heating_rate_c_per_hour=self._heating_rate_c_per_hour,
+            response_curve=self._off_curve,
+            coast_curve=self._build_coast_curve(),
+            heating_duration_minutes=self._off_duration_minutes,
+            slope_at_off=self._slope_at_off,
+            curvature_at_off=self._curvature_at_off,
+            peak_temperature=self._peak_temperature,
+            off_context=self._off_context,
+            peak_method=method,
+        )
+        self.completed_cycles += 1
 
     def observe_heater(self, state: bool | None, now: float, temperature: float | None) -> None:
         """Track confirmed switch edges; unknown states abort partial cycles."""

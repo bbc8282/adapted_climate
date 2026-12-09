@@ -674,5 +674,108 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.model.memory["WARM_HEATING"].long_term, {})
 
 
+class PeakMethodEvidenceTests(unittest.IsolatedAsyncioTestCase):
+    """How a peak was accepted stays visible in the stored record; related: curve_storage.py."""
+
+    async def asyncSetUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        root = Path(self.folder.name)
+        self.hass = SimpleNamespace(config=SimpleNamespace(path=lambda *parts: str(root.joinpath(*parts))))
+        self.store = CurveStore(self.hass, "entry-one")
+        await self.store.open()
+
+    async def asyncTearDown(self):
+        self.folder.cleanup()
+
+    @staticmethod
+    def tracked(reports, *, until):
+        tracker = CurveTracker()
+        tracker.seed(False, 23.7, 0)
+        tracker.switch(True, 0, start_reason="THRESHOLD_START")
+        for minute in (10, 20, 30):
+            tracker.report_temperature(round(23.7 + minute * 0.01, 3), minute * 60)
+        tracker.switch(False, 1800, off_reason="TARGET_REACHED", response_observed=True)
+        for at, value in reports:
+            tracker.report_temperature(value, 1800 + at)
+        tracker.advance(1800 + until)
+        return tracker.take_results()
+
+    async def test_plateau_and_fall_are_told_apart_in_the_cycle_record(self):
+        plateau, plateau_cooling = self.tracked(
+            ((3600, 24.5), (7200, 24.7), (9000, 24.6), (16000, 24.58)), until=6 * 3600)
+        self.assertEqual(await self.store.save(plateau), (True, "ACCEPTED"))
+        self.assertEqual(await self.store.save(plateau_cooling), (True, "ACCEPTED"))
+        fall, = self.tracked(((1800, 24.5), (3600, 24.3), (4500, 24.2)), until=4600)
+        fall = replace(fall, cycle_id="fall", started_at=fall.started_at + 86400, off_at=fall.off_at + 86400,
+                       peak_at=fall.peak_at + 86400, ended_at=fall.ended_at + 86400)
+        self.assertEqual(await self.store.save(fall), (True, "ACCEPTED"))
+        timeout, = self.tracked(tuple((minute * 60, round(24.0 + minute * 0.003, 3)) for minute in range(10, 361, 10)),
+                                until=6 * 3600)
+        timeout = replace(timeout, cycle_id="timeout", started_at=timeout.started_at + 2 * 86400,
+                          off_at=timeout.off_at + 2 * 86400, ended_at=timeout.ended_at + 2 * 86400)
+        self.assertEqual(await self.store.save(timeout), (False, "INCOMPLETE_PEAK"))
+
+        rows = {(row["id"], row["curve_type"]): row for row in (await self.store.read_cycles(30))["cycles"]}
+        saved = rows[plateau.cycle_id, "WARM_HEATING"]
+        self.assertEqual(saved["end_reason"], "PEAK_PLATEAU")
+        self.assertTrue(saved["accepted"])
+        self.assertEqual(saved["peak_temperature"], 24.7)
+        self.assertEqual(saved["peak_delay_minutes"], 120)
+        evidence = saved["analysis"]["peak_confirmation"]
+        self.assertEqual(evidence["method"], "plateau")
+        self.assertTrue(evidence["plateau"]["accepted"])
+        self.assertEqual(evidence["plateau"]["peak_age_minutes"], 240)
+        self.assertEqual(evidence["plateau"]["minimum_peak_age_minutes"], 60)
+        self.assertEqual(evidence["plateau"]["maximum_rise_c"], .05)
+        self.assertIsNone(evidence["observed_persist_minutes"])
+        self.assertIsNone(evidence["observed_extra_drop_c"])
+        self.assertEqual(rows[plateau.cycle_id, "COOLING"]["analysis"]["peak_confirmation"]["method"], "plateau")
+
+        evidence = rows["fall", "WARM_HEATING"]["analysis"]["peak_confirmation"]
+        self.assertEqual(rows["fall", "WARM_HEATING"]["end_reason"], "PEAK_CONFIRMED")
+        self.assertEqual(evidence["method"], "fall")
+        self.assertEqual(evidence["minimum_persist_minutes"], 15)
+        self.assertEqual(evidence["observed_persist_minutes"], 15)
+        self.assertIsNone(evidence["plateau"])
+
+        evidence = rows["timeout", "WARM_HEATING"]["analysis"]["peak_confirmation"]
+        self.assertEqual(rows["timeout", "WARM_HEATING"]["end_reason"], "PEAK_TIMEOUT")
+        self.assertIsNone(evidence["method"])
+        self.assertEqual(evidence["plateau"]["reason"], "PEAK_TOO_RECENT")
+        self.assertFalse(evidence["plateau"]["accepted"])
+
+        # Both accepted peaks feed the runtime model and survive a reopen; the method is in the row.
+        reopened = CurveStore(self.hass, "entry-one")
+        await reopened.open()
+        self.assertEqual(len(reopened.model.runtime_samples), 2)
+        self.assertEqual(reopened.model.accepted["WARM_HEATING"], 2)
+        with closing(sqlite3.connect(reopened.path)) as conn:
+            stored = dict(conn.execute(
+                "SELECT end_reason, json_extract(analysis_json,'$.peak_confirmation.method') "
+                "FROM cycles WHERE curve_type='WARM_HEATING'").fetchall())
+        self.assertEqual(stored, {"PEAK_PLATEAU": "plateau", "PEAK_CONFIRMED": "fall", "PEAK_TIMEOUT": None})
+
+    async def test_rows_saved_before_the_method_existed_still_read(self):
+        legacy = CurveResult(
+            "legacy", "WARM_HEATING", "THRESHOLD_START", "TARGET_REACHED",
+            "PEAK_CONFIRMED", "BALANCED", 100, 1900, 3700, 4000,
+            {0: 0.0, 1: 0.2}, 0.6, None,
+            start_temperature=23, off_temperature=25, peak_temperature=25.6, slope_at_off=0.8,
+            peak_confirmation_drop=.3, peak_confirmation_reports=2, peak_confirmation_extra_drop=.1,
+        )
+        await self.store.save(legacy)
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
+            analysis = json.loads(conn.execute("SELECT analysis_json FROM cycles").fetchone()[0])
+            for key in ("method", "minimum_persist_minutes", "observed_persist_minutes", "plateau"):
+                del analysis["peak_confirmation"][key]
+            conn.execute("UPDATE cycles SET analysis_json=?", (json.dumps(analysis),))
+        reopened = CurveStore(self.hass, "entry-one")
+        await reopened.open()
+        row = (await reopened.read_cycles(30))["cycles"][0]
+        self.assertNotIn("method", row["analysis"]["peak_confirmation"])
+        self.assertEqual(row["analysis"]["peak_confirmation"]["observed_extra_drop_c"], .1)
+        self.assertEqual(len(reopened.model.runtime_samples), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,7 +21,9 @@ from .curve_learning import (
 from .curve_memory import CurveMemory
 from .peak_prediction import control_hold, long_term_control_supported, sample as peak_sample
 from .off_response import MAX_OFF_PROFILES, valid_profile
-from .history import PEAK_CONFIRM_DROP, PEAK_CONFIRM_EXTRA_DROP, PEAK_CONFIRM_REPORTS
+from .history import (
+    PEAK_CONFIRM_DROP, PEAK_CONFIRM_EXTRA_DROP, PEAK_CONFIRM_PERSIST_SECONDS, PEAK_CONFIRM_REPORTS,
+)
 from .const import DEFAULT_PEAK_OBSERVATION_HOURS, OFF_MODELS
 
 _LOGGER = logging.getLogger(__name__)
@@ -632,7 +634,14 @@ class CurveStore:
                                                                         if result.peak_confirmation_drop is not None
                                                                         and result.peak_confirmation_extra_drop is not None else None),
                                               "observed_reports": result.peak_confirmation_reports,
-                                              "maximum_wait_minutes": self.max_peak_wait_minutes},
+                                              "maximum_wait_minutes": self.max_peak_wait_minutes,
+                                              # How the peak was accepted: "fall" (0.2 C then 0.1 C, held for the
+                                              # persistence time) or "plateau" (observation limit, rise shown to be
+                                              # over); None without a peak. Related: history.py, curve_learning.py.
+                                              "method": result.peak_method,
+                                              "minimum_persist_minutes": PEAK_CONFIRM_PERSIST_SECONDS / 60,
+                                              "observed_persist_minutes": result.peak_confirmation_persist_minutes,
+                                              "plateau": result.plateau},
                         "learning": {"applied": accepted, "before": before, "after": after,
                                      "promoted": any(count > old_promotions.get(key, 0)
                                                      for key, count in new_promotions.items())}}

@@ -7,7 +7,9 @@ from math import exp, isfinite
 from uuid import uuid4
 import time
 
-from .history import TemperatureHistory, PeakTracker
+from .history import (
+    PEAK_METHOD_FALL, PEAK_METHOD_PLATEAU, PeakTracker, TemperatureHistory, plateau_evidence,
+)
 from .curve_memory import Bucket, CurveMemory, CURRENT_MAX_AGE, blended
 from .off_response import MAX_OFF_PROFILES, predict_off, valid_profile
 from .const import DEFAULT_PEAK_OBSERVATION_HOURS
@@ -73,6 +75,9 @@ class CurveCycle:
     cooling_outdoor_reports: list[tuple[float, float | None, float]] = field(default_factory=list)
     sunrise_saving: bool = False
     sunrise_prediction: dict | None = None
+    # How the peak was accepted and what the limit check saw; related: history.py plateau_evidence.
+    peak_method: str | None = None
+    plateau: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -110,6 +115,10 @@ class CurveResult:
     cooling_outdoor_groups: dict[int, str] = field(default_factory=dict)
     sunrise_saving: bool = False
     sunrise_prediction: dict | None = None
+    # "fall", "plateau" or None (no peak); related: history.py, curve_storage.py evidence.
+    peak_method: str | None = None
+    peak_confirmation_persist_minutes: float | None = None
+    plateau: dict | None = None
 
 
 # Grade confirmed outcomes separately from incomplete observations; related: curve_storage.py, runtime.py.
@@ -845,30 +854,7 @@ class CurveTracker:
             # Related: history.py PeakTracker and runtime.py measured Peak comparisons.
             confirmed = cycle.peak_tracker is not None and cycle.peak_tracker.report(self.temperature, now)
             if confirmed and cycle.peak_tracker.peak_at >= cycle.off_at:
-                cycle.peak_at = cycle.peak_tracker.peak_at
-                cycle.peak_temperature = cycle.peak_tracker.peak_temperature
-                cycle.cooling_baseline = cycle.peak_temperature
-                cycle.cooling_last_temperature = cycle.peak_temperature
-                cycle.cooling_last_tick = cycle.peak_at
-                cycle.cooling_next_tick = cycle.peak_at + BUCKET_SECONDS
-                cycle.cooling_previous_report_temperature = self.temperature
-                cycle.cooling_previous_report_at = now
-                self._finish_heating(now, "PEAK_CONFIRMED")
-                # Retroactive cooling ticks retain the old held value, not the later decline.
-                # Related: curve_storage.py; actual report timestamps must not be backdated.
-                # Rebuild cooling bins from held actual reports during confirmation, never backdate a drop.
-                while cycle.cooling_next_tick <= min(now, cycle.peak_at + MAX_COOLING_SECONDS):
-                    held = cycle.peak_temperature
-                    for at, value in cycle.off_reports:
-                        if at >= cycle.cooling_next_tick:
-                            break
-                        if at >= cycle.peak_at:
-                            held = value
-                    index = int((cycle.cooling_next_tick - cycle.peak_at) / BUCKET_SECONDS) - 1
-                    cycle.cooling_buckets[index] = round(held - cycle.cooling_last_temperature, 3)
-                    cycle.cooling_last_temperature = held
-                    cycle.cooling_last_tick = cycle.cooling_next_tick
-                    cycle.cooling_next_tick += BUCKET_SECONDS
+                self._accept_peak(cycle, now, PEAK_METHOD_FALL, "PEAK_CONFIRMED")
             if cycle.peak_tracker is not None:
                 cycle.candidate_peak_at = cycle.peak_tracker.peak_at
                 cycle.candidate_peak_temperature = cycle.peak_tracker.peak_temperature
@@ -996,8 +982,56 @@ class CurveTracker:
         limit = (cycle.off_at + self.max_peak_wait_seconds
                  if cycle.peak_at is None and cycle.off_at is not None else None)
         if limit is not None and now >= limit:
+            # No fall was confirmed within the limit. Accept the observed maximum only when the
+            # held reports show that the rise is over; an invalidated or overflowed observation
+            # never qualifies. Related: history.py plateau_evidence, curve_storage.py.
+            tracker = cycle.peak_tracker
+            if tracker is not None and not cycle.invalid_reason and self.temperature is not None:
+                cycle.plateau = plateau_evidence(
+                    cycle.off_reports, cycle.off_at, limit, tracker.peak_at,
+                    tracker.peak_temperature, tracker.responded)
+                if cycle.plateau["accepted"]:
+                    self._accept_peak(cycle, now, PEAK_METHOD_PLATEAU, "PEAK_PLATEAU")
+                    # Close the cooling bins that already lie behind this late acceptance.
+                    self.advance(now)
+                    return
             self._finish_heating(now, "PEAK_TIMEOUT")
             self.cycle = None
+
+    def _accept_peak(self, cycle: CurveCycle, now: float, method: str, end_reason: str) -> None:
+        """Close the heating segment at the tracker's maximum and open the cooling segment.
+
+        ``method`` records how the peak was accepted: a confirmed fall, or a plateau at the
+        observation limit. Related: history.py PeakTracker, curve_storage.py.
+        """
+        cycle.peak_method = method
+        cycle.peak_at = cycle.peak_tracker.peak_at
+        cycle.peak_temperature = cycle.peak_tracker.peak_temperature
+        cycle.cooling_baseline = cycle.peak_temperature
+        cycle.cooling_last_temperature = cycle.peak_temperature
+        cycle.cooling_last_tick = cycle.peak_at
+        cycle.cooling_next_tick = cycle.peak_at + BUCKET_SECONDS
+        cycle.cooling_previous_report_temperature = self.temperature
+        # A fall is confirmed by the report being processed; a plateau is accepted on a timer
+        # or before a late report is applied, so the held value keeps its own report time.
+        cycle.cooling_previous_report_at = (
+            now if method == PEAK_METHOD_FALL or not cycle.off_reports else cycle.off_reports[-1][0])
+        self._finish_heating(now, end_reason)
+        # Retroactive cooling ticks retain the old held value, not the later decline.
+        # Related: curve_storage.py; actual report timestamps must not be backdated.
+        # Rebuild cooling bins from held actual reports during confirmation, never backdate a drop.
+        while cycle.cooling_next_tick <= min(now, cycle.peak_at + MAX_COOLING_SECONDS):
+            held = cycle.peak_temperature
+            for at, value in cycle.off_reports:
+                if at >= cycle.cooling_next_tick:
+                    break
+                if at >= cycle.peak_at:
+                    held = value
+            index = int((cycle.cooling_next_tick - cycle.peak_at) / BUCKET_SECONDS) - 1
+            cycle.cooling_buckets[index] = round(held - cycle.cooling_last_temperature, 3)
+            cycle.cooling_last_temperature = held
+            cycle.cooling_last_tick = cycle.cooling_next_tick
+            cycle.cooling_next_tick += BUCKET_SECONDS
 
     def _off_profile(self, cycle: CurveCycle) -> dict | None:
         """Sample held OFF reports on a five-minute grid and retain the exact last peak report."""
@@ -1058,7 +1092,19 @@ class CurveTracker:
             automatic_restart=automatic_restart,
             sunrise_saving=cycle.sunrise_saving,
             sunrise_prediction=cycle.sunrise_prediction,
+            **self._peak_evidence(cycle),
         ))
+
+    @staticmethod
+    def _peak_evidence(cycle: CurveCycle) -> dict:
+        """How the peak was accepted, for the stored cycle analysis; related: curve_storage.py."""
+        tracker = cycle.peak_tracker
+        held = tracker.confirmation_persist_seconds if tracker is not None else None
+        return {
+            "peak_method": cycle.peak_method if cycle.peak_at is not None else None,
+            "peak_confirmation_persist_minutes": held / 60 if held is not None else None,
+            "plateau": dict(cycle.plateau) if cycle.plateau is not None else None,
+        }
 
     # Pair cooling bins with outdoor reports on the same timeline; related: runtime.py.
     def report_cooling_outdoor(self, now: float, value: float | None, expires_at: float) -> None:
@@ -1121,6 +1167,7 @@ class CurveTracker:
             cooling_outdoor_groups=self._cooling_outdoor_groups(cycle),
             target_peak_temperature=cycle.target_peak_temperature if cycle.sunrise_saving else None,
             sunrise_saving=cycle.sunrise_saving,
+            **self._peak_evidence(cycle),
         ))
 
     def take_results(self) -> list[CurveResult]:

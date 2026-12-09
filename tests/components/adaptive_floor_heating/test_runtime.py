@@ -1382,7 +1382,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(cycle.invalid_reason)
         self.assertEqual(self.runtime.observation.off_at, observed_off_at)
         self.assertEqual(self.runtime._off_peak_deadlines, {})
-        for elapsed, temperature in ((610, 21.0), (620, 20.8), (630, 20.7)):
+        # 20.8 opens the decline; it must have been held for 15 minutes when 20.7 arrives.
+        for elapsed, temperature in ((610, 21.0), (620, 20.8), (1520, 20.7)):
             with patch("custom_components.adaptive_floor_heating.runtime.time.time", return_value=off_at + elapsed), \
                  patch.object(self.hass.loop, "time", return_value=observed_off_at + elapsed):
                 self.write("sensor.room", str(temperature))
@@ -1813,8 +1814,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 for elapsed in (2100, 2300):
                     observation.report_temperature(20.5, now - 3600 + elapsed)
                     tracker.report_temperature(20.5, wall - 3600 + elapsed)
-                observation.report_temperature(20.2, now - 600)
-                tracker.report_temperature(20.2, wall - 600)
+                # The decline has to be held for 15 minutes before the next report can confirm it.
+                observation.report_temperature(20.2, now - 900)
+                tracker.report_temperature(20.2, wall - 900)
                 before = self.runtime.thermal_model.accepted_cycles
                 with patch("custom_components.adaptive_floor_heating.runtime.time.time", return_value=wall):
                     self.write("sensor.room", "20.1")
@@ -2292,14 +2294,15 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         now = self.hass.loop.time()
         observation = self.runtime.observation
         observation.seed_heater(False)
-        observation.observe_heater(True, now - 2700, 22)
+        observation.observe_heater(True, now - 3000, 22)
         for elapsed, temperature in ((600, 22.1), (1200, 22.2), (1500, 22.3)):
-            observation.report_temperature(temperature, now - 2700 + elapsed)
-        observation.observe_heater(False, now - 1200, 22.3)
-        observation.report_temperature(22.6, now - 900)
-        observation.report_temperature(22.3, now - 600)
+            observation.report_temperature(temperature, now - 3000 + elapsed)
+        observation.observe_heater(False, now - 1500, 22.3)
+        observation.report_temperature(22.6, now - 1200)
+        # The decline has to be held for 15 minutes before the next report can confirm it.
+        observation.report_temperature(22.3, now - 900)
         self.runtime._off_predictions = {"existing": 22.7, "curve": 22.5}
-        self.runtime._off_diagnostic_at = confirmed_off_at = time.time() - 1200
+        self.runtime._off_diagnostic_at = confirmed_off_at = time.time() - 1500
         self.runtime.last_off_prediction = {
             "off_at": confirmed_off_at, "predictions": dict(self.runtime._off_predictions),
             "confidences": {"existing": None, "curve": None},
@@ -2312,7 +2315,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(comparison["errors"]["curve"], -0.1)
         self.assertEqual(comparison["off_at"], confirmed_off_at)
         self.assertAlmostEqual(comparison["peak_at"] - comparison["off_at"], 300)
-        self.assertAlmostEqual(comparison["completed_at"] - comparison["off_at"], 1200, delta=0.01)
+        self.assertAlmostEqual(comparison["completed_at"] - comparison["off_at"], 1500, delta=0.01)
         self.assertEqual(comparison["confidences"], {"existing": None, "curve": None})
         self.assertEqual(comparison["comparison_counts"], {"existing": 0, "curve": 0})
         self.assertEqual(len(self.runtime.prediction_errors["curve"]), 1)
@@ -2351,12 +2354,13 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         now = self.hass.loop.time()
         observation = self.runtime.observation
         observation.seed_heater(False)
-        observation.observe_heater(True, now - 2700, 22)
+        observation.observe_heater(True, now - 3000, 22)
         for elapsed, temperature in ((600, 22.1), (1200, 22.2), (1500, 22.3)):
-            observation.report_temperature(temperature, now - 2700 + elapsed)
-        observation.observe_heater(False, now - 1200, 22.3)
-        observation.report_temperature(22.6, now - 900)
-        observation.report_temperature(22.3, now - 600)
+            observation.report_temperature(temperature, now - 3000 + elapsed)
+        observation.observe_heater(False, now - 1500, 22.3)
+        observation.report_temperature(22.6, now - 1200)
+        # The decline has to be held for 15 minutes before the next report can confirm it.
+        observation.report_temperature(22.3, now - 900)
         self.write("sensor.room", "22.2")
         self.assertEqual(self.runtime.last_peak_comparison["actual_peak"], 22.6)
         self.assertEqual(self.runtime.last_peak_comparison["errors"], {})

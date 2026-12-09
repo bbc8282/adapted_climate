@@ -54,6 +54,9 @@ class DiagnosticTests(unittest.TestCase):
         observation.report_temperature(24.4, 4200)
         self.assertEqual(observation.phase, "peak_confirming")
         observation.report_temperature(24.3, 4800)
+        self.assertEqual(observation.phase, "peak_confirming")
+        self.assertEqual(observation.completed_cycles, 0)
+        observation.report_temperature(24.3, 5100)
         self.assertEqual(observation.completed_cycles, 1)
         self.assertNotEqual(observation.phase, "peak_confirming")
 
