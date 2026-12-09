@@ -169,13 +169,16 @@ class PeakTrackerTests(unittest.TestCase):
         self.assertEqual(tracker.peak_at, 0)
 
     def test_three_minute_swings_of_03_c_never_confirm_while_the_level_rises(self):
-        # 0.35 C peak-to-peak every three minutes on a level that rises 0.3 C per hour.
+        # 0.35 C peak-to-peak every three minutes on a level that rises 0.3 C per hour. Each swing
+        # passes 0.225 C and then 0.35 C below the maximum 30 s apart: both thresholds, no hold.
         tracker = PeakTracker(0, 0, 24.0, 23.5, True)
-        pattern = (0.175, 0.05, -0.175, -0.05, 0.1, 0.0)
-        for step in range(1, 6 * 120):
+        pattern = (0.175, 0.0, -0.05, -0.175, 0.0, 0.1)
+        for step in range(6, 6 * 120):
             at = step * 30
             self.assertFalse(tracker.report(round(24.0 + at / 3600 * 0.3 + pattern[step % 6], 3), at))
         self.assertGreater(tracker.peak_temperature, 25.7)
+        # The maximum is the top of the last swing, not an early one frozen by a confirmation.
+        self.assertEqual(tracker.peak_at, 6 * 119 * 30)
 
     def test_recorded_boiler_sensor_swings_after_off_do_not_confirm(self):
         tracker = PeakTracker(0, 0, RECORDED_JITTER_OFF, RECORDED_JITTER_OFF - 0.7, True)
