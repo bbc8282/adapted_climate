@@ -177,5 +177,56 @@ class ThermalLearningModelTests(unittest.TestCase):
             ThermalLearningModel.from_snapshot(damaged)
 
 
+class RoundedCurveEndTests(unittest.TestCase):
+    """A saved model must load again; related: thermal_model.py from_snapshot, history.py _build_on_curve."""
+
+    # Durations of two live cycles whose 4-decimal curve end lies above the unrounded duration.
+    DURATIONS = (46.56499079539984, 58.11407467273336)
+
+    @staticmethod
+    def observed_cycle(duration_minutes):
+        from custom_components.adaptive_floor_heating.history import ThermalObservation
+        observation = ThermalObservation()
+        observation.seed_heater(False)
+        off_at = duration_minutes * 60
+        observation.observe_heater(True, 0, 23.0)
+        for minute in range(5, int(duration_minutes), 5):
+            observation.report_temperature(round(23.0 + minute * 0.01, 3), minute * 60)
+        off_value = round(23.0 + duration_minutes * 0.01, 3)
+        observation.observe_heater(False, off_at, off_value)
+        for minute, delta in ((30, 0.4), (60, 0.6), (90, 0.3), (110, 0.2)):
+            observation.report_temperature(round(off_value + delta, 3), off_at + minute * 60)
+        return observation.last_cycle
+
+    def test_snapshot_with_a_curve_end_rounded_above_the_duration_restores(self):
+        import json
+        model = ThermalLearningModel()
+        for duration in self.DURATIONS:
+            completed = self.observed_cycle(duration)
+            self.assertIsNotNone(completed)
+            # The stored end minute is rounded to four decimals and exceeds the real duration.
+            self.assertGreater(completed.response_curve[-1][0], completed.heating_duration_minutes)
+            self.assertTrue(model.add_cycle(completed))
+        self.assertEqual(len(model.response_curves), 2)
+        saved = json.loads(json.dumps(model.snapshot()))
+        for curve in saved["response_curves"]:
+            self.assertGreater(curve["points"][-1][0], curve["duration"])
+        restored = ThermalLearningModel.from_snapshot(saved)
+        self.assertEqual(restored.snapshot(), model.snapshot())
+        self.assertEqual(restored.accepted_cycles, 2)
+
+    def test_curve_end_far_beyond_the_duration_is_still_rejected(self):
+        model = ThermalLearningModel()
+        model.add_cycle(self.observed_cycle(self.DURATIONS[0]))
+        damaged = model.snapshot()
+        damaged["response_curves"][0]["points"][-1][0] = damaged["response_curves"][0]["duration"] + 0.02
+        with self.assertRaisesRegex(ValueError, "Invalid response curve point"):
+            ThermalLearningModel.from_snapshot(damaged)
+        shortened = model.snapshot()
+        shortened["response_curves"][0]["points"][-1][0] = shortened["response_curves"][0]["duration"] - 0.02
+        with self.assertRaisesRegex(ValueError, "Invalid response curve endpoints"):
+            ThermalLearningModel.from_snapshot(shortened)
+
+
 if __name__ == "__main__":
     unittest.main()

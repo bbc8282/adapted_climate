@@ -14,6 +14,9 @@ CONFIDENCE_SAMPLE_GOAL = 10
 OUTLIER_SIGMAS = 3.0
 MAX_RESPONSE_CURVES = 24
 MAX_CURVE_POINTS = 145
+# Curve minutes are stored rounded to 4 decimals while ``duration`` keeps full precision, so the
+# last point may lie a rounding step past the duration. Writer and loader share this tolerance.
+CURVE_END_TOLERANCE_MINUTES = 0.01
 
 # (minimum, maximum, minimum outlier distance, confidence scale)
 METRIC_LIMITS = {
@@ -122,7 +125,7 @@ class ThermalLearningModel:
         if (any(not isfinite(t) or not isfinite(rise) or abs(rise) > 10 for t, rise in pairs)
                 or pairs[0] != (0.0, 0.0)
                 or any(right[0] <= left[0] for left, right in zip(pairs, pairs[1:]))
-                or abs(pairs[-1][0] - duration) > 0.01):
+                or abs(pairs[-1][0] - duration) > CURVE_END_TOLERANCE_MINUTES):
             return None
         peak_rise = pairs[-1][1] + residual
         if not 0.3 <= peak_rise <= 10:
@@ -391,15 +394,18 @@ class ThermalLearningModel:
                             or abs(value) > 20):
                         raise ValueError("Invalid response curve derivative")
                 previous = -1.0
+                # The saved end minute is round(duration, 4) and can exceed the unrounded
+                # duration by up to 5e-5; refusing it discarded the whole model at every restart.
+                latest = curve["duration"] + CURVE_END_TOLERANCE_MINUTES
                 for minute, fraction in points:
                     if (isinstance(minute, bool) or not isinstance(minute, (int, float))
-                            or not isfinite(minute) or not previous < minute <= curve["duration"]
+                            or not isfinite(minute) or not previous < minute <= latest
                             or isinstance(fraction, bool) or not isinstance(fraction, (int, float))
                             or not isfinite(fraction) or abs(fraction) > 4):
                         raise ValueError("Invalid response curve point")
                     previous = minute
                 if (points[0] != [0, 0]
-                        or abs(points[-1][0] - curve["duration"]) > 0.01):
+                        or abs(points[-1][0] - curve["duration"]) > CURVE_END_TOLERANCE_MINUTES):
                     raise ValueError("Invalid response curve endpoints")
                 coast = curve["coast_points"]
                 if (not isinstance(coast, list) or len(coast) > MAX_CURVE_POINTS
