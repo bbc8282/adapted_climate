@@ -69,6 +69,41 @@ class ActuatorTests(unittest.IsolatedAsyncioTestCase):
         self.actor.request(False)
         self.assertTrue(await self.actor.wait())
 
+    async def test_late_on_window_opens_only_for_an_abandoned_on(self):
+        self.assertFalse(self.actor.late_on)
+        self.actor.request(True)
+        self.assertFalse(self.actor.late_on)
+        # OFF right after the confirmation, before the ON task has finished, abandons nothing.
+        self.actor.observe(True)
+        self.actor.request(False)
+        await self.actor.wait()
+        self.assertFalse(self.actor.late_on)
+        self.confirm = False
+        self.actor.request(True)
+        await self.actor.wait()
+        self.assertTrue(self.actor.late_on)
+        # A new ON is confirmed on its own and closes the old window.
+        self.confirm = True
+        self.actor.request(True)
+        await self.actor.wait()
+        self.assertFalse(self.actor.late_on)
+        self.actor.request(False)
+        await self.actor.wait()
+        self.assertFalse(self.actor.late_on)
+
+    async def test_late_on_window_expires(self):
+        from custom_components.adaptive_floor_heating.const import (
+            COMMAND_TIMEOUT, HEATER_UNAVAILABLE_GRACE, LATE_ON_WINDOW)
+        self.assertGreater(LATE_ON_WINDOW, HEATER_UNAVAILABLE_GRACE + COMMAND_TIMEOUT)
+        self.confirm = False
+        self.actor.request(True)
+        await self.actor.wait()
+        until = self.actor.late_on_until
+        self.actor._clock = lambda: until - 0.001
+        self.assertTrue(self.actor.late_on)
+        self.actor._clock = lambda: until
+        self.assertFalse(self.actor.late_on)
+
     async def test_on_does_not_preempt_pending_off(self):
         self.confirm = False
         self.actor.observe(True, initial=True)

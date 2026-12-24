@@ -15,7 +15,7 @@ from .const import (
     CLIMATE_OFF_TEMPERATURE, CLIMATE_ON_TEMPERATURE,
     CONF_HEATER, CONF_MODE, CONF_OCCUPANCY_DWELL, CONF_OUTDOOR_TEMPERATURE_SENSOR, CONF_ROOMS, CONF_SCHEDULE,
     CONF_TEMPERATURE_SENSOR, CONF_ZONES, DEFAULT_OCCUPANCY_DWELL_MINUTES, MAX_OCCUPANCY_DWELL_MINUTES,
-    ROOM_SET_CHANGED,
+    LATE_HEATER_ON, LATE_ON_LIMIT, ROOM_SET_CHANGED,
     MIN_PEAK_OBSERVATION_HOURS, MAX_PEAK_OBSERVATION_HOURS,
     MODE_MULTI_ZONE_INTEGRATED, DEFAULT_PREDICTION_MODE,
     HEATER_UNAVAILABLE_DELAY, HEATER_UNAVAILABLE_GRACE, PREDICTION_MODES, OFF_MODELS,
@@ -212,6 +212,11 @@ class HeatingRuntime:
         self._runtime_off_planned_at: float | None = None
         self.runtime_off_plan: dict | None = None
         self._off_transition_pending = False
+        # Stop and recover from our own ON command arriving late; related: actuator.py late_on.
+        self._late_on_recovering = False
+        self._late_on_resend = False
+        self._late_on_count = 0
+        self._late_on_counted: float | None = None
         self.actuator = SwitchActuator(
             self._send, self._queue_evaluate, self._fault, hass.loop.time
         )
@@ -427,6 +432,23 @@ class HeatingRuntime:
             {"entity_id": entity_id, "new_state": self.hass.states.get(entity_id)}, hold=False
         )
 
+    def _clear_transient_actuation_fault(self) -> None:
+        """A known heater state ends a transient fault, but not a late ON still being stopped."""
+        if not self._late_on_recovering and self._late_on_count < LATE_ON_LIMIT:
+            self.controller.faults.discard("actuation_fault")
+
+    def _stop_late_on(self) -> None:
+        """Turn OFF a heater that applied our abandoned ON; the mode stays as selected."""
+        if self._late_on_counted != self.actuator.late_on_until:
+            # Bounces and further heaters of the same abandoned command count once.
+            self._late_on_counted = self.actuator.late_on_until
+            self._late_on_count += 1
+        _LOGGER.warning("%s turned on after its ON command was abandoned (%d of %d); sending OFF",
+                        self.heater, self._late_on_count, LATE_ON_LIMIT)
+        self._late_on_recovering = True
+        self._fault("actuation_fault")
+        self.actuator.request(False, retry=True, force=True)
+
     def _state_event(self, data, *, hold: bool = True) -> None:
         """Consume current observations synchronously before dispatching decisions."""
         if self._closed:
@@ -474,9 +496,10 @@ class HeatingRuntime:
                     )
                 self._notify()
                 return
-            if self._release_heater_hold(entity_id) and not self._state_transiently_unknown(state):
+            released = self._release_heater_hold(entity_id) and not self._state_transiently_unknown(state)
+            if released:
                 # A command that timed out during the blip is a transient fault as well.
-                self.controller.faults.discard("actuation_fault")
+                self._clear_transient_actuation_fault()
             was_pending = self.actuator.busy
             previous = self.actuator.observed
             on_started_at = self.actuator.changed_at if previous is True else None
@@ -493,11 +516,14 @@ class HeatingRuntime:
                 # Recover a transient command fault only after the source switch reports
                 # a known state again; related: actuator.py, controller.py.
                 if previous_member is None:
-                    self.controller.faults.discard("actuation_fault")
+                    self._clear_transient_actuation_fault()
+            late_on = (observed is True and previous_member is not True and self.actuator.late_on
+                       and not self._off_transition_pending)
+            off_exhausted = self.actuator.off_exhausted
             external = self.actuator.observe(aggregate)
             if external:
                 self._clear_runtime_off_schedule()
-            if aggregate is False and previous_member is None:
+            if aggregate is False and previous_member is None and not self._late_on_recovering:
                 # A restored OFF state after HA reconnect starts with no cooldown.
                 # Related: controller.py, tests/components/adaptive_floor_heating/test_runtime.py.
                 self.actuator.changed_at = now - self.controller.settings.minimum_off_time
@@ -505,6 +531,20 @@ class HeatingRuntime:
             if previous_member is not None and observed is not None and previous_member != observed:
                 expected = self.actuator.pending
                 external = external or expected is None or observed != expected
+            if late_on:
+                external = False
+                self._stop_late_on()
+            elif self._late_on_recovering and observed is True and (released or previous_member is None):
+                # OFF attempts made while the entity was unavailable were dropped; related: evaluate().
+                self._late_on_resend = True
+            late_run = self._late_on_recovering
+            if late_run and aggregate is False:
+                self._late_on_recovering = self._late_on_resend = False
+                # An OFF seen only after the attempts ran out keeps the fault.
+                if not off_exhausted:
+                    self._clear_transient_actuation_fault()
+            elif aggregate is True and requested is True and not external:
+                self._late_on_count = 0
             temperature = self.controller.temperature
             transitioning = len(self.heaters) > 1 and aggregate is None and was_pending
             if transitioning:
@@ -530,7 +570,7 @@ class HeatingRuntime:
                     # Capture both models before the OFF edge clears the active ON trace.
                     # Related: off_response.py; preserve the forecast used by AUTO.
                     live_forecast = predictive_stop.forecast if predictive_stop else self.off_prediction or {}
-                    if (aggregate is False and previous is True and not external
+                    if (aggregate is False and previous is True and not external and not late_run
                             and not self._learning_reset_pending):
                         try:
                             self._off_predictions = self._predict_both_off(now, live_forecast=live_forecast)
@@ -637,8 +677,10 @@ class HeatingRuntime:
                             )
                     if external:
                         self.curve_tracker.invalidate("EXTERNAL_OVERRIDE")
+                    elif late_run:
+                        self.curve_tracker.invalidate(LATE_HEATER_ON)
                     self._queue_curve_results()
-                if external and self.controller.mode != "off":
+                if late_run or (external and self.controller.mode != "off"):
                     self.observation.invalidate_cycle(aggregate)
                 else:
                     self.observation.observe_heater(aggregate, now, temperature)
@@ -1124,6 +1166,9 @@ class HeatingRuntime:
                     cycle.id, self._predictive_off_target(), deepcopy(self.off_prediction), self._sunrise_active,
                 )
             self.actuator.request(decision.heating)
+        if self._late_on_resend and self.actuator.off_exhausted and not self._heater_hold:
+            self._late_on_resend = False
+            self.actuator.request(False, retry=True)
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
@@ -1384,7 +1429,7 @@ class HeatingRuntime:
             return decision
         target = self.controller.target + self.controller.settings.hot_tolerance
         cycle = self.curve_tracker.cycle
-        if cycle is not None and cycle.invalid_reason == "EXTERNAL_OVERRIDE":
+        if cycle is not None and cycle.invalid_reason in ("EXTERNAL_OVERRIDE", LATE_HEATER_ON):
             return None
         if self.actuator.observed is False:
             learned_wait = self._wait_after_off(now, "curve")
@@ -2044,7 +2089,11 @@ class HeatingRuntime:
             self._off_predictions = {}
             self._clear_runtime_off_schedule()
         self._read_current_temperature(self.hass.loop.time())
+        had_faults = bool(self.controller.faults)
         self.controller.set_mode(mode, self.hass.loop.time(), self.actuator.observed, self.actuator.changed_at)
+        if had_faults and mode != "off":
+            # An explicit resume cleared the latched faults and starts a new late-ON count.
+            self._late_on_count = 0
         if mode == "off":
             self._off_transition_pending = (
                 self._off_transition_pending or self.actuator.observed is True

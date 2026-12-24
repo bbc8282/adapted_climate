@@ -505,8 +505,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.report_time += timedelta(seconds=1)
         last_changed = (datetime.now(UTC) if previous is None or previous.state != value
                         else previous.last_changed)
-        state = SimpleNamespace(state=value, attributes=attributes, last_reported=self.report_time,
-                                 last_changed=last_changed)
+        state = SimpleNamespace(entity_id=entity_id, state=value, attributes=attributes,
+                                last_reported=self.report_time, last_changed=last_changed)
         self.states[entity_id] = state
         kind = "state_reported" if previous and previous.state == value and previous.attributes == attributes else "state_changed"
         self.hass.bus.fire(kind, {"entity_id": entity_id, "new_state": state, "old_state": previous})
@@ -1322,6 +1322,319 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.runtime.actuator.observed)
         self.assertIn("external_override", self.runtime.controller.faults)
         self.assertEqual(self.runtime.controller.mode, "off")
+
+    # A command that is executed after its confirmation timeout; related: actuator.py late_on.
+    def report_boiler(self, setpoint):
+        self.write("climate.boiler", "heat", {"min_temp": 5, "max_temp": 40, "temperature": setpoint})
+
+    async def start_boiler(self, *, minimum_off_time=1800, **saved):
+        """Start one climate heater in AUTO below its target, recording every written setpoint."""
+        self.setpoints = []
+
+        async def call(domain, action, data, blocking):
+            self.setpoints.append(data["temperature"])
+            if self.confirm_commands:
+                self.report_boiler(data["temperature"])
+        self.hass.services.async_call = call
+        self.entry.data["heater"] = "climate.boiler"
+        if "climate.boiler" not in self.states:
+            self.report_boiler(10)
+        self.hass.saved["adaptive_floor_heating.one.runtime"] = {
+            "schema_version": 1, "target": 23, "mode": "auto", "faults": [], "preset": "home", **saved}
+        self.confirm_commands = False
+        self.runtime = self.make_runtime(Settings(minimum_on_time=0, minimum_off_time=minimum_off_time))
+        await self.runtime.async_start()
+
+    async def time_out_on(self):
+        """Let the pending ON expire; the recovery OFF then sees the still unchanged OFF state."""
+        await asyncio.sleep(0.03)
+        await self.settle()
+        self.assertIn("actuation_fault", self.runtime.controller.faults)
+        self.assertFalse(self.runtime.actuator.busy)
+
+    async def end_minimum_off(self):
+        self.runtime.actuator.changed_at -= self.runtime.controller.settings.minimum_off_time
+        self.runtime._minimum_off_until = None
+        self.runtime.evaluate()
+        await asyncio.sleep(0)
+
+    async def test_late_on_after_timeout_is_stopped_and_recovers(self):
+        await self.start_boiler()
+        await self.time_out_on()
+        self.assertEqual(self.setpoints, [30, 10])
+        # The boiler applies the first command only now and reports it in steps.
+        self.runtime.actuator._timeout = 1
+        self.report_boiler(29)
+        await self.settle()
+        self.assertEqual(self.setpoints, [30, 10, 10])
+        for setpoint in (30, 27, 30):
+            self.report_boiler(setpoint)
+            await self.settle()
+        self.assertEqual(self.setpoints, [30, 10, 10])
+        self.assertEqual(self.runtime.controller.mode, "auto")
+        self.assertEqual(self.runtime.controller.faults, {"actuation_fault"})
+        self.report_boiler(10)
+        await self.settle()
+        self.assertEqual(self.runtime.controller.mode, "auto")
+        self.assertEqual(self.runtime.controller.faults, set())
+        self.assertEqual(self.runtime.decision.state, "WAIT_MIN_OFF")
+        self.assertEqual(self.setpoints, [30, 10, 10])
+        self.confirm_commands = True
+        await self.end_minimum_off()
+        await self.settle()
+        self.assertEqual(self.setpoints[3:], [30])
+        self.assertTrue(self.runtime.actuator.observed)
+        self.assertEqual(self.runtime.decision.state, "HEATING")
+
+    async def test_late_on_bounce_inside_window_is_stopped_again(self):
+        await self.start_boiler()
+        await self.time_out_on()
+        self.runtime.actuator._timeout = 1
+        for setpoint in (30, 18, 30):
+            self.report_boiler(setpoint)
+            await self.settle()
+        self.assertEqual(self.setpoints, [30, 10, 10, 10])
+        self.assertEqual(self.runtime.controller.mode, "auto")
+        self.report_boiler(10)
+        await self.settle()
+        self.assertEqual(self.runtime.controller.faults, set())
+        # One abandoned command counts once however often the entity bounces.
+        self.assertEqual(self.runtime._late_on_count, 1)
+
+    async def test_late_on_run_is_excluded_from_learning(self):
+        await self.start_boiler()
+        await self.time_out_on()
+        self.confirm_commands = True
+        self.report_boiler(30)
+        await self.settle()
+        self.assertFalse(self.runtime.actuator.observed)
+        cycle = self.runtime.curve_tracker.cycle
+        self.assertIsNotNone(cycle.off_at)
+        self.assertEqual(cycle.invalid_reason, "LATE_HEATER_ON")
+        self.assertIsNone(self.runtime.observation.off_at)
+        self.assertIsNone(self.runtime.last_off_prediction)
+        self.assertEqual(self.runtime._off_predictions, {})
+
+    async def test_manual_on_without_abandoned_command_stays_external(self):
+        self.write("sensor.room", "25")
+        await self.start_boiler()
+        self.report_boiler(30)
+        await self.settle()
+        self.assertEqual(self.setpoints, [])
+        self.assertEqual(self.runtime.controller.mode, "off")
+        self.assertEqual(self.runtime.controller.faults, {"external_override"})
+        self.assertEqual(self.runtime.curve_tracker.cycle.invalid_reason, "EXTERNAL_OVERRIDE")
+
+    async def test_manual_on_after_late_window_stays_external(self):
+        from custom_components.adaptive_floor_heating.const import LATE_ON_WINDOW
+        await self.start_boiler()
+        await self.time_out_on()
+        self.runtime.actuator._clock = lambda: self.hass.loop.time() + LATE_ON_WINDOW
+        self.report_boiler(30)
+        await self.settle()
+        self.assertEqual(self.setpoints, [30, 10])
+        self.assertEqual(self.runtime.controller.mode, "off")
+        self.assertEqual(self.runtime.controller.faults, {"actuation_fault", "external_override"})
+
+    async def test_late_on_revealed_by_return_from_unavailable_is_stopped(self):
+        await self.start_boiler()
+        # Commands to an unavailable entity are dropped, so the recovery OFF never arrived.
+        self.write("climate.boiler", "unavailable")
+        await self.time_out_on()
+        self.confirm_commands = True
+        self.report_boiler(30)
+        await self.settle()
+        self.assertEqual(self.setpoints, [30, 10, 10])
+        self.assertFalse(self.runtime.actuator.observed)
+        self.assertEqual(self.runtime.controller.mode, "auto")
+        self.assertEqual(self.runtime.controller.faults, set())
+        self.assertEqual(self.runtime.decision.state, "WAIT_MIN_OFF")
+
+    async def test_late_on_off_lost_while_unavailable_is_repeated(self):
+        for returns_before_last_timeout in (False, True):
+            with self.subTest(returns_before_last_timeout=returns_before_last_timeout):
+                self.states.pop("climate.boiler", None)
+                await self.start_boiler()
+                await self.time_out_on()
+                self.report_boiler(30)
+                self.write("climate.boiler", "unavailable")
+                await asyncio.sleep(0)
+                if not returns_before_last_timeout:
+                    async with asyncio.timeout(2):
+                        while not self.runtime.actuator.off_exhausted:
+                            await asyncio.sleep(0.001)
+                self.report_boiler(30)
+                # The first round of three OFF attempts was lost; wait for the second round.
+                async with asyncio.timeout(2):
+                    while len(self.setpoints) < 6:
+                        await asyncio.sleep(0.001)
+                self.assertIn("actuation_fault", self.runtime.controller.faults)
+                self.assertEqual(self.runtime.controller.mode, "auto")
+                self.confirm_commands = True
+                await self.runtime.actuator.wait()
+                await self.settle()
+                self.assertFalse(self.runtime.actuator.observed)
+                self.assertEqual(self.runtime.controller.faults, set())
+                await self.runtime.async_stop()
+
+    async def test_late_on_outage_beyond_grace_keeps_recovery_and_minimum_off(self):
+        await self.start_boiler()
+        await self.time_out_on()
+        self.runtime.heater_hold_seconds = 0.02
+        self.report_boiler(30)
+        self.write("climate.boiler", "unavailable")
+        await asyncio.sleep(0.08)
+        self.assertIsNone(self.runtime.actuator.observed)
+        self.assertIn("actuation_fault", self.runtime.controller.faults)
+        self.confirm_commands = True
+        self.report_boiler(30)
+        await self.settle()
+        self.assertFalse(self.runtime.actuator.observed)
+        self.assertEqual(self.setpoints[-1], 10)
+        self.assertEqual(self.runtime.controller.mode, "auto")
+        self.assertEqual(self.runtime.controller.faults, set())
+        self.assertEqual(self.runtime.decision.state, "WAIT_MIN_OFF")
+
+    async def test_late_on_without_confirmed_off_stays_faulted(self):
+        await self.start_boiler()
+        await self.time_out_on()
+        self.report_boiler(30)
+        await asyncio.sleep(0.08)
+        await self.settle()
+        self.assertEqual(self.setpoints, [30, 10, 10, 10, 10])
+        self.assertTrue(self.runtime.actuator.off_exhausted)
+        self.runtime.evaluate()
+        await self.settle()
+        self.assertEqual(len(self.setpoints), 5)
+        self.assertEqual(self.runtime.controller.mode, "auto")
+        self.assertEqual(self.runtime.controller.faults, {"actuation_fault"})
+        self.assertEqual(self.runtime.decision.state, "FAULT")
+        # An OFF that shows up after the attempts ran out does not clear the fault.
+        self.report_boiler(10)
+        await self.settle()
+        self.assertIn("actuation_fault", self.runtime.controller.faults)
+        self.assertEqual(self.runtime.decision.state, "FAULT")
+
+    async def test_repeated_late_on_latches_until_explicit_resume(self):
+        from custom_components.adaptive_floor_heating.const import LATE_ON_LIMIT
+        await self.start_boiler()
+        for attempt in range(1, LATE_ON_LIMIT + 1):
+            self.confirm_commands = False
+            await self.time_out_on()
+            self.confirm_commands = True
+            self.report_boiler(30)
+            await self.settle()
+            # The heater is always stopped, but only the first ones resume by themselves.
+            self.assertFalse(self.runtime.actuator.observed)
+            self.assertEqual(self.runtime.controller.mode, "auto")
+            self.assertEqual("actuation_fault" in self.runtime.controller.faults, attempt == LATE_ON_LIMIT)
+            self.confirm_commands = False
+            await self.end_minimum_off()
+        self.assertEqual(self.runtime.decision.state, "FAULT")
+        self.assertEqual(self.setpoints, [30, 10, 10] * LATE_ON_LIMIT)
+        # A brief outage must not reopen the loop.
+        self.write("climate.boiler", "unavailable")
+        self.report_boiler(10)
+        await self.settle()
+        self.assertEqual(self.runtime.controller.faults, {"actuation_fault"})
+        self.assertEqual(self.setpoints, [30, 10, 10] * LATE_ON_LIMIT)
+        self.confirm_commands = True
+        self.runtime.set_mode("auto")
+        await self.settle()
+        self.assertTrue(self.runtime.actuator.observed)
+        self.assertEqual(self.runtime.controller.faults, set())
+        self.assertEqual(self.runtime._late_on_count, 0)
+
+    async def test_confirmed_on_resets_late_on_count(self):
+        await self.start_boiler()
+        await self.time_out_on()
+        self.confirm_commands = True
+        self.report_boiler(30)
+        await self.settle()
+        self.assertEqual(self.runtime._late_on_count, 1)
+        await self.end_minimum_off()
+        await self.settle()
+        self.assertTrue(self.runtime.actuator.observed)
+        self.assertEqual(self.runtime._late_on_count, 0)
+
+    async def test_late_on_after_superseded_on_is_stopped(self):
+        await self.start_boiler()
+        self.runtime.actuator._timeout = 1
+        await asyncio.sleep(0)
+        self.write("sensor.room", "25")
+        await self.settle()
+        self.assertEqual(self.setpoints, [30, 10])
+        self.confirm_commands = True
+        self.report_boiler(30)
+        await self.settle()
+        self.assertEqual(self.setpoints, [30, 10, 10])
+        self.assertFalse(self.runtime.actuator.observed)
+        self.assertEqual(self.runtime.controller.mode, "auto")
+        self.assertEqual(self.runtime.controller.faults, set())
+        self.assertEqual(self.runtime.decision.state, "IDLE")
+
+    async def test_late_on_after_user_selected_off_is_stopped(self):
+        await self.start_boiler()
+        await self.time_out_on()
+        self.runtime.set_mode("off")
+        await self.settle()
+        self.confirm_commands = True
+        self.report_boiler(30)
+        await self.settle()
+        self.assertEqual(self.setpoints, [30, 10, 10])
+        self.assertFalse(self.runtime.actuator.observed)
+        self.assertEqual(self.runtime.controller.mode, "off")
+        self.assertNotIn("external_override", self.runtime.controller.faults)
+
+    async def test_late_on_of_either_integrated_heater_stops_all(self):
+        self.entry.data = {
+            "mode": "multi_zone_integrated", "room_count": 2,
+            "zones": [{"zone_id": "1", "heater": "switch.heater"},
+                      {"zone_id": "2", "heater": "switch.heater_2"}],
+            "temperature_sensor": "sensor.room",
+        }
+        both = ["switch.heater", "switch.heater_2"]
+        for late in (both[:1], both[1:], both):
+            with self.subTest(late=late):
+                for entity_id in both:
+                    self.write(entity_id, "off")
+                self.hass.saved["adaptive_floor_heating.one.runtime"] = {
+                    "schema_version": 1, "target": 23, "mode": "auto", "faults": [], "preset": "home"}
+                self.confirm_commands = False
+                self.calls.clear()
+                self.runtime = self.make_runtime(Settings(minimum_on_time=0))
+                await self.runtime.async_start()
+                await self.time_out_on()
+                self.runtime.actuator._timeout = 1
+                for entity_id in late:
+                    self.write(entity_id, "on")
+                    await self.settle()
+                self.assertEqual(self.calls, [
+                    ("switch", "turn_on", both), ("switch", "turn_off", both), ("switch", "turn_off", both)])
+                self.assertEqual(self.runtime.controller.mode, "auto")
+                for entity_id in late:
+                    self.write(entity_id, "off")
+                    await self.settle()
+                self.assertFalse(self.runtime.actuator.observed)
+                self.assertEqual(self.runtime.controller.mode, "auto")
+                self.assertEqual(self.runtime.controller.faults, set())
+                self.assertEqual(self.runtime.decision.state, "WAIT_MIN_OFF")
+                self.assertEqual(self.runtime._late_on_count, 1)
+                await self.runtime.async_stop()
+
+    async def test_restored_actuation_fault_stops_heater_and_stays_latched(self):
+        for setpoint in (30, 10):
+            with self.subTest(setpoint=setpoint):
+                self.report_boiler(setpoint)
+                await self.start_boiler(faults=["actuation_fault"])
+                self.confirm_commands = True
+                await self.settle()
+                self.assertFalse(self.runtime.actuator.observed)
+                self.assertEqual(self.setpoints, [10] if setpoint == 30 else [])
+                self.assertEqual(self.runtime.controller.mode, "auto")
+                self.assertEqual(self.runtime.controller.faults, {"actuation_fault"})
+                self.assertEqual(self.runtime.decision.state, "FAULT")
+                await self.runtime.async_stop()
 
     async def test_off_state_changed_during_storage_prevents_detachment(self):
         await self.start_heating()

@@ -61,6 +61,15 @@ HEATER_UNAVAILABLE_DELAY = 10.0
 HEATER_UNAVAILABLE_GRACE = 90.0
 COMMAND_TIMEOUT = 10.0
 OFF_RETRY_DELAYS = (5.0, 10.0)
+# An ON observed this long after our own ON was abandoned (timed out or replaced by OFF) is that
+# command arriving late, not a manual change. It covers an entity that went unavailable with the
+# command and is held for HEATER_UNAVAILABLE_GRACE, one more COMMAND_TIMEOUT for the OFF that
+# follows, and a setpoint reported in steps over several seconds.
+# Related: actuator.py late_on, runtime.py _state_event.
+LATE_ON_WINDOW = 120.0
+# Late ONs in a row, without a confirmed ON between them, after which the fault stays latched.
+# The heater is still turned OFF each time; earlier ones resume after the minimum OFF time.
+LATE_ON_LIMIT = 3
 CONF_COLD_TOLERANCE = "cold_tolerance"
 CONF_HOT_TOLERANCE = "hot_tolerance"
 CONF_HEAT_HOT_TOLERANCE = "heat_hot_tolerance"
@@ -93,3 +102,5 @@ CLIMATE_OFF_TEMPERATURE = 10.0
 HEATER_DOMAINS = ("switch", "climate")
 # Curve/observation invalid reason when the measured room set changed; related: runtime.py, frontend/panel.js.
 ROOM_SET_CHANGED = "ROOM_SET_CHANGED"
+# Curve invalid reason of a run started by a late ON; related: runtime.py, frontend/panel.js.
+LATE_HEATER_ON = "LATE_HEATER_ON"

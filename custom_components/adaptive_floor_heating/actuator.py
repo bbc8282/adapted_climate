@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 import logging
 
-from .const import COMMAND_TIMEOUT, OFF_RETRY_DELAYS
+from .const import COMMAND_TIMEOUT, LATE_ON_WINDOW, OFF_RETRY_DELAYS
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -24,6 +24,8 @@ class SwitchActuator:
         self.desired = False
         self.pending: bool | None = None
         self.off_exhausted = False
+        # Until then an observed ON is our own abandoned command; related: runtime.py _state_event.
+        self.late_on_until: float | None = None
         self._generation = 0
         self._task: asyncio.Task | None = None
         self._retired: set[asyncio.Task] = set()
@@ -43,6 +45,16 @@ class SwitchActuator:
         return unexpected
 
     @property
+    def late_on(self) -> bool:
+        """An ON observed now is an abandoned ON command arriving late.
+
+        The OFF sent after an abandoned ON is confirmed by the still unchanged OFF
+        state, so it proves nothing about a command the device has yet to apply.
+        """
+        return (self.late_on_until is not None and self.pending is not True
+                and self._clock() < self.late_on_until)
+
+    @property
     def busy(self) -> bool:
         return self._task is not None and not self._task.done()
 
@@ -60,6 +72,8 @@ class SwitchActuator:
             self._task.cancel()
             self._retired.add(self._task)
             self._task.add_done_callback(self._retired.discard)
+        if superseded_on and self.observed is not True:
+            self.late_on_until = self._clock() + LATE_ON_WINDOW
         self.desired = heating
         self._generation += 1
         self.pending = None
@@ -69,6 +83,8 @@ class SwitchActuator:
             return
         generation = self._generation
         self.pending = heating
+        if heating:
+            self.late_on_until = None
         self._task = asyncio.create_task(
             self._run(heating, generation), name="adaptive_floor_heating_switch"
         )
@@ -97,6 +113,7 @@ class SwitchActuator:
                     _LOGGER.debug("Switch command failed: %s", type(err).__name__)
             self._fault("actuation_fault")
             if heating:
+                self.late_on_until = self._clock() + LATE_ON_WINDOW
                 self._task = None
                 self.pending = None
                 self.request(False, force=True)
